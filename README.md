@@ -55,6 +55,8 @@ Zero setup — inspects the live Community Cluster `ML-DSA-44` V2 transaction (`
 ```
 
 ### 5. `bench-net` — Direct TPU QUIC (with SWQoS) & RPC Benchmark
+By default, `bench-net` interleaves `ed25519-v1`, `pq1-v2`, and `pq2-v2` round-robin (with Latin-square order rotation) inside blockhash-bounded sub-waves (`--schedule interleaved --max-wave-txs 180`), pre-warms upcoming scheduled leader QUIC connections (`--prewarm-quic true`), enforces a `2,500 ms` per-stream write timeout (`--quic-stream-timeout-ms 2500`), and reports raw vs. warm-connection drop rates, unconditional 4-slot window misses, and RTT-stratified breakdowns (`--rtt-split-ms 50`).
+
 **Community Cluster — Direct TPU QUIC with Staked Validator SWQoS:**
 ```bash
 ./target/release/solana-pq-bench bench-net \
@@ -62,7 +64,8 @@ Zero setup — inspects the live Community Cluster `ML-DSA-44` V2 transaction (`
   --transport quic \
   --staked-identity /path/to/staked-identity.json \
   --treasury ./bench-treasury.json \
-  --count 30 --workers 4 --interval-ms 150 \
+  --count 200 --workers 4 --interval-ms 50 \
+  --schedule interleaved --max-wave-txs 180 \
   --json results/community_quic_swqos.json \
   --csv results/community_quic_swqos.csv
 ```
@@ -88,10 +91,17 @@ Zero setup — inspects the live Community Cluster `ML-DSA-44` V2 transaction (`
   --json results/edgenet_rpc.json
 ```
 
-### Linux VM `tc netem` Transatlantic Packet-Loss Matrix
-On your Linux test VM:
+### Linux VM `tc netem` Packet-Loss Matrix (UDP-Scoped Egress or Symmetric Two-Way)
+On your Linux test VM (`UDP_ONLY=1` scopes `netem` strictly to UDP/QUIC while keeping TCP RPC `getSlot` unimpaired):
 ```bash
+# Full 24,000-tx 8-cell matrix (0/55ms x 0/1/2/5% loss, egress-only +55ms added RTT):
 sudo IFACE=eth0 \
+  TREASURY=./bench-treasury.json \
+  STAKED_ID=/path/to/staked-identity.json \
+  ./scripts/run_netem_loss_matrix.sh
+
+# Symmetric two-way UDP impairment via ifb0 (+110ms RTT at DELAY_MS=55, upload + ACK loss):
+sudo IFACE=eth0 NETEM_MODE=symmetric \
   TREASURY=./bench-treasury.json \
   STAKED_ID=/path/to/staked-identity.json \
   ./scripts/run_netem_loss_matrix.sh

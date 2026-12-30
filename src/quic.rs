@@ -134,12 +134,15 @@ impl ServerCertVerifier for SkipServerVerification {
     }
 }
 
+pub const DEFAULT_QUIC_STREAM_TIMEOUT_MS: u64 = 2_500;
+
 /// Direct TPU QUIC client with connection pooling and optional SWQoS staked identity authentication.
 pub struct TpuQuicClient {
     endpoint: Endpoint,
     connections: Mutex<HashMap<SocketAddr, Connection>>,
     identity_pubkey: String,
     is_staked_mode: bool,
+    stream_timeout: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -148,15 +151,28 @@ pub struct QuicSendOutcome {
     pub target: SocketAddr,
     pub stream_write_ms: f64,
     pub rtt_ms: f64,
+    pub cold_connect: bool,
 }
 
 impl TpuQuicClient {
-    /// Create a direct TPU QUIC client.
+    /// Create a direct TPU QUIC client with the default per-stream write timeout (`2,500 ms`).
+    #[allow(dead_code)]
+    pub fn new(staked_identity: Option<&Keypair>) -> Result<Self> {
+        Self::new_with_timeout(
+            staked_identity,
+            Duration::from_millis(DEFAULT_QUIC_STREAM_TIMEOUT_MS),
+        )
+    }
+
+    /// Create a direct TPU QUIC client with an explicit per-stream write timeout.
     ///
     /// If `staked_identity` is `Some`, its Ed25519 keypair is presented as the TLS 1.3
     /// client certificate so TPU validators apply Stake-Weighted QoS (SWQoS).
     /// Otherwise, an ephemeral unstaked Ed25519 identity certificate is used.
-    pub fn new(staked_identity: Option<&Keypair>) -> Result<Self> {
+    pub fn new_with_timeout(
+        staked_identity: Option<&Keypair>,
+        stream_timeout: Duration,
+    ) -> Result<Self> {
         let _ = ring_provider().install_default();
 
         let ephemeral = Keypair::new();
@@ -205,6 +221,7 @@ impl TpuQuicClient {
             connections: Mutex::new(HashMap::new()),
             identity_pubkey,
             is_staked_mode,
+            stream_timeout: stream_timeout.max(Duration::from_millis(100)),
         })
     }
 
@@ -216,13 +233,19 @@ impl TpuQuicClient {
         self.is_staked_mode
     }
 
+    pub fn stream_timeout(&self) -> Duration {
+        self.stream_timeout
+    }
+
     /// Obtain an open pooled QUIC connection to `addr` or establish a fresh one.
-    pub async fn get_or_connect(&self, addr: SocketAddr) -> Result<Connection> {
+    /// Returns `(Connection, cold_connect)` where `cold_connect` is `true` when a
+    /// new 1-RTT TLS 1.3 handshake was performed.
+    pub async fn get_or_connect(&self, addr: SocketAddr) -> Result<(Connection, bool)> {
         {
             let guard = self.connections.lock().await;
             if let Some(conn) = guard.get(&addr) {
                 if conn.close_reason().is_none() {
-                    return Ok(conn.clone());
+                    return Ok((conn.clone(), false));
                 }
             }
         }
@@ -238,17 +261,73 @@ impl TpuQuicClient {
             .with_context(|| format!("QUIC handshake failed with {addr}"))?;
 
         let mut guard = self.connections.lock().await;
+        if let Some(existing) = guard.get(&addr) {
+            if existing.close_reason().is_none() {
+                conn.close(VarInt::from_u32(0), b"duplicate connect");
+                return Ok((existing.clone(), false));
+            }
+        }
         guard.insert(addr, conn.clone());
-        Ok(conn)
+        Ok((conn, true))
+    }
+
+    /// Pre-establish pooled QUIC connections concurrently to upcoming TPU targets so
+    /// timed benchmark waves do not absorb initial 1-RTT TLS handshake overhead.
+    pub async fn prewarm_targets(&self, addrs: &[SocketAddr]) -> usize {
+        let mut to_connect: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
+        {
+            let guard = self.connections.lock().await;
+            for &a in addrs {
+                let already_open = guard
+                    .get(&a)
+                    .is_some_and(|existing| existing.close_reason().is_none());
+                if !already_open && !to_connect.contains(&a) {
+                    to_connect.push(a);
+                }
+            }
+        }
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for addr in to_connect {
+            let endpoint = self.endpoint.clone();
+            tasks.spawn(async move {
+                let server_name = addr.ip().to_string();
+                let connecting = endpoint.connect(addr, &server_name).ok()?;
+                let conn = tokio::time::timeout(Duration::from_millis(2_500), connecting)
+                    .await
+                    .ok()?
+                    .ok()?;
+                Some((addr, conn))
+            });
+        }
+
+        let mut newly_warmed = 0usize;
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok(Some((addr, conn))) = joined {
+                let mut guard = self.connections.lock().await;
+                let already_open = guard
+                    .get(&addr)
+                    .is_some_and(|existing| existing.close_reason().is_none());
+                if already_open {
+                    conn.close(VarInt::from_u32(0), b"duplicate prewarm");
+                } else {
+                    guard.insert(addr, conn);
+                    newly_warmed += 1;
+                }
+            }
+        }
+        newly_warmed
     }
 
     /// Open a unidirectional QUIC stream and write the serialized transaction bytes,
-    /// matching Agave's TPU QUIC ingress protocol.
+    /// matching Agave's TPU QUIC ingress protocol, bounded by `self.stream_timeout`
+    /// so stalled `MAX_STREAMS` / `MAX_STREAM_DATA` credits cannot block indefinitely.
     pub async fn send_wire_tx(&self, addr: SocketAddr, wire_bytes: &[u8]) -> Result<QuicSendOutcome> {
-        let conn = self.get_or_connect(addr).await?;
         let t0 = Instant::now();
+        let (conn, cold_connect) = self.get_or_connect(addr).await?;
+        let timeout_dur = self.stream_timeout;
 
-        let send_res = async {
+        let send_fut = async {
             let mut stream = conn
                 .open_uni()
                 .await
@@ -261,11 +340,20 @@ impl TpuQuicClient {
                 .finish()
                 .map_err(|e| anyhow!("finishing QUIC uni-stream to {addr}: {e}"))?;
             Ok::<(), anyhow::Error>(())
-        }
-        .await;
+        };
+
+        let send_res = match tokio::time::timeout(timeout_dur, send_fut).await {
+            Ok(inner) => inner,
+            Err(_) => Err(anyhow!(
+                "QUIC stream write timed out after {} ms ({addr}, {}B tx)",
+                timeout_dur.as_millis(),
+                wire_bytes.len()
+            )),
+        };
 
         if send_res.is_err() {
-            // Evict broken connection from pool so next send reconnects cleanly
+            // Close and evict broken or credit-stalled connection so next send reconnects cleanly
+            conn.close(VarInt::from_u32(1), b"stream write error or timeout");
             let mut guard = self.connections.lock().await;
             guard.remove(&addr);
             send_res?;
@@ -275,6 +363,7 @@ impl TpuQuicClient {
             target: addr,
             stream_write_ms: t0.elapsed().as_secs_f64() * 1000.0,
             rtt_ms: conn.rtt().as_secs_f64() * 1000.0,
+            cold_connect,
         })
     }
 
